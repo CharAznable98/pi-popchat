@@ -15,6 +15,7 @@ static int displayCount(void) { return (int)[[NSScreen screens] count]; }
 static unsigned int displayAt(int i) { return displayID([[NSScreen screens] objectAtIndex:i]); }
 static void popchatActivateForPanel(void) { if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES]; }
 static bool popchatApplicationActive(void) { return NSApp.isActive; }
+static bool popchatPanelIsOrdered(void *window) { return [(__bridge NSWindow *)window isVisible]; }
 
 // NSEvent and NSScreen.frame share AppKit global coordinates (in points).
 // Use the full frame so the menu bar and Dock also select their display.
@@ -93,6 +94,11 @@ const macWindowCanJoinAllApplications application.MacWindowCollectionBehavior = 
 // Called on the AppKit main thread alongside the visibility mutation.
 func nativeApplicationIsActive() bool { return bool(C.popchatApplicationActive()) }
 
+// An ordered window can be occluded. Wails IsVisible checks occlusion state.
+func nativePanelIsOrdered(w *application.WebviewWindow) bool {
+	return bool(C.popchatPanelIsOrdered(w.NativeWindow()))
+}
+
 // Capture once before activation; activation completion retains this screen.
 func mouseScreen() *application.Screen {
 	var id uint32
@@ -129,5 +135,5 @@ func nativeScreens() []*application.Screen {
 	return screens
 }
 
-// Explicit user invocation activates keyboard delivery while retaining the panel Space semantics.
+// A focused menu invocation activates keyboard delivery while retaining the panel Space semantics.
 func nativeActivateForPanel() { C.popchatActivateForPanel() }

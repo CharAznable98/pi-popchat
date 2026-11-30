@@ -37,6 +37,14 @@ type Desktop struct {
 	detectMu                 sync.Mutex
 }
 
+type panelInvocation uint8
+
+const (
+	panelFromMenu panelInvocation = iota
+	panelFromShortcut
+	panelFromSelection
+)
+
 func (d *Desktop) setError(s string) {
 	d.mu.Lock()
 	d.errorText = s
@@ -258,43 +266,50 @@ func (d *Desktop) hidePanel() {
 	})
 }
 func (d *Desktop) showPanel() {
-	d.showPanelOn(activeWindowScreen())
+	d.showPanelOn(activeWindowScreen(), panelFromMenu)
 }
-func (d *Desktop) showPanelOn(screen *application.Screen) {
-	revision, hiddenAt := d.presentPanelWithPending(screen, true)
+func (d *Desktop) showPanelOn(screen *application.Screen, invocation panelInvocation) {
+	revision, hiddenAt := d.presentPanel(screen, invocation)
 	go d.resolvePanel(revision, hiddenAt, true)
-}
-func (d *Desktop) presentPanel(screen *application.Screen) {
-	d.presentPanelWithPending(screen, false)
 }
 
 // Native presentation never waits for Engine, persistence, or Agent startup.
 // A revision prevents an earlier open/hide from completing a later invocation.
-func (d *Desktop) presentPanelWithPending(screen *application.Screen, pending bool) (revision uint64, hiddenAt time.Time) {
+func (d *Desktop) presentPanel(screen *application.Screen, invocation panelInvocation) (revision uint64, hiddenAt time.Time) {
 	application.InvokeSync(func() {
 		select {
 		case <-d.done:
 			return
 		default:
 		}
+		focus := invocation == panelFromMenu
+		reuse := invocation == panelFromSelection && nativePanelIsOrdered(d.panel)
 		d.mu.Lock()
 		d.panelRevision++
-		d.panelPending = pending
+		d.panelPending = invocation != panelFromSelection
 		revision, hiddenAt = d.panelRevision, d.panelHiddenAt
 		d.panelWanted = true
-		d.panelActivationPending = !nativeApplicationIsActive()
-		d.panelActivationScreen = screen
+		d.panelActivationPending = focus && !nativeApplicationIsActive()
+		d.panelActivationScreen = nil
+		if d.panelActivationPending {
+			d.panelActivationScreen = screen
+		}
 		d.mu.Unlock()
-		if screen != nil {
+		if !reuse && screen != nil {
 			d.panel.SetScreen(screen)
 		}
 		// Even a selection whose backend session is ready needs one fresh view
 		// before the previously displayed conversation may accept input.
 		d.panel.ExecJS(fmt.Sprintf("document.documentElement.dataset.popchatPanelPending='true';window.dispatchEvent(new CustomEvent('popchat:panel-opening',{detail:{revision:%d,pending:true}}))", revision))
-		d.panel.Show()
-		nativeActivateForPanel()
-		d.panel.Focus()
-		d.panel.ExecJS("document.querySelector('textarea')?.focus()")
+		if !reuse {
+			// The nonactivating NSPanel orders forward without becoming key.
+			d.panel.Show()
+		}
+		if focus {
+			nativeActivateForPanel()
+			d.panel.Focus()
+			d.panel.ExecJS("document.querySelector('textarea')?.focus()")
+		}
 	})
 	return
 }
@@ -395,7 +410,7 @@ func (d *Desktop) showMain() {
 }
 
 // AppKit may restore the main window as key while activating the application.
-// Complete only an explicit panel invocation, using its original target screen.
+// Complete a focused menu invocation using its original target screen.
 func (d *Desktop) completePanelActivation() {
 	application.InvokeSync(func() {
 		select {
@@ -452,7 +467,7 @@ func (d *Desktop) togglePanel() {
 		d.hidePanel()
 		return
 	}
-	d.showPanelOn(target)
+	d.showPanelOn(target, panelFromShortcut)
 }
 func (d *Desktop) setShortcut(key string) error {
 	key = strings.TrimSpace(key)

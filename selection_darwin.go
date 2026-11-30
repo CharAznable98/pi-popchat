@@ -72,14 +72,15 @@ func popchatSelectionClicked(payload *C.char) {
 	}
 	// Capture placement before showing or activating any conversation window.
 	screen := mouseScreen()
-	go func() {
-		prompt := selectionPrompt(v)
-		if _, err := d.submitSelection(prompt); err != nil {
-			d.setError(err.Error())
-			return
-		}
-		d.presentPanel(screen)
-	}()
+	go d.showSelection(v, screen)
+}
+
+func (d *Desktop) showSelection(v selectionPayload, screen *application.Screen) {
+	if _, err := d.submitSelection(selectionPrompt(v)); err != nil {
+		d.setError(err.Error())
+		return
+	}
+	d.presentPanel(screen, panelFromSelection)
 }
 
 //export popchatSelectionPermissionChanged

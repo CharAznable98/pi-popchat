@@ -92,6 +92,9 @@ static bool popchatPanelAboveFixture(void *pointer, int pid) {
 }
 static bool popchatWindowOnActiveSpace(void *pointer) { return [(__bridge NSWindow *)pointer isOnActiveSpace]; }
 static int popchatFrontmostPID(void) { return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; }
+static void popchatActivateProbeApplication(int pid) {
+ [[NSRunningApplication runningApplicationWithProcessIdentifier:pid] activateWithOptions:0];
+}
 */
 import "C"
 
@@ -135,6 +138,9 @@ func frontmostPID() int {
 	var pid int
 	application.InvokeSync(func() { pid = int(C.popchatFrontmostPID()) })
 	return pid
+}
+func activateProbeApplication(pid int) {
+	application.InvokeSync(func() { C.popchatActivateProbeApplication(C.int(pid)) })
 }
 
 func panelOnActiveSpace(w *application.WebviewWindow) bool {

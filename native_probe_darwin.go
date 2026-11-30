@@ -127,6 +127,33 @@ func runDesktopProbe(d *Desktop) int {
 	})
 	record("both-webviews-ready", ready, "requires runtime-ready and navigation-finished for main and panel")
 	record("startup-hide-before-navigation", ready && !d.main.IsVisible() && !d.panel.IsVisible(), fmt.Sprintf("mainVisible=%v panelVisible=%v", d.main.IsVisible(), d.panel.IsVisible()))
+	if os.Getenv("PI_POPCHAT_CHECK_DESKTOP_CASE") == "panel-presentation" {
+		probePanelPresentation(d, record, wait)
+	} else {
+		probeDesktopWindows(d, record, wait)
+		probePanelPresentation(d, record, wait)
+	}
+	failed := 0
+	for _, r := range results {
+		if !r.Pass {
+			failed++
+		}
+	}
+	nativeProbeTrace.Lock()
+	trace := append([]nativeProbeTraceEntry{}, nativeProbeTrace.entries...)
+	nativeProbeTrace.Unlock()
+	b, _ := json.MarshalIndent(map[string]any{"suite": "owned-native-desktop", "results": results, "failed": failed, "dataDir": d.engine.Root(), "windowEvents": trace}, "", "  ")
+	fmt.Println(string(b))
+	if path := os.Getenv("PI_POPCHAT_CHECK_OUTPUT"); path != "" {
+		_ = os.WriteFile(path, b, 0600)
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+func probeDesktopWindows(d *Desktop, record func(string, bool, string), wait func(func() bool) bool) {
 	nativeProbeMark("begin-window-checks")
 	root := d.engine.Root()
 	_, err := d.engine.NewSession("main", "")
@@ -149,7 +176,7 @@ func runDesktopProbe(d *Desktop) int {
 		d.togglePanel()
 		record("mouse-panel-centered-"+target.ID, wait(func() bool {
 			s, err := d.panel.GetScreen()
-			return err == nil && s != nil && s.ID == target.ID && d.panel.IsVisible() && d.panel.IsFocused() && panelCentered(d.panel)
+			return err == nil && s != nil && s.ID == target.ID && d.panel.IsVisible() && d.main.IsFocused() && !d.panel.IsFocused() && panelCentered(d.panel)
 		}), "foreground main window is on another screen when multiple screens are available")
 		if len(screens) > 1 {
 			other := screens[(i+1)%len(screens)]
@@ -161,7 +188,7 @@ func runDesktopProbe(d *Desktop) int {
 			d.togglePanel()
 			record("mouse-cross-screen-toggle-"+target.ID, wait(func() bool {
 				s, err := d.panel.GetScreen()
-				return err == nil && s != nil && s.ID == other.ID && d.panel.IsVisible() && d.panel.IsFocused() && panelCentered(d.panel)
+				return err == nil && s != nil && s.ID == other.ID && d.panel.IsVisible() && d.main.IsFocused() && !d.panel.IsFocused() && panelCentered(d.panel)
 			}), "visible panel follows the next explicit shortcut invocation")
 		}
 		d.togglePanel()
@@ -261,7 +288,7 @@ func runDesktopProbe(d *Desktop) int {
 			d.togglePanel()
 			placed := wait(func() bool {
 				screen, err := d.panel.GetScreen()
-				return err == nil && screen != nil && screen.ID == target.ID && d.panel.IsVisible() && d.panel.IsFocused()
+				return err == nil && screen != nil && screen.ID == target.ID && d.panel.IsVisible() && !d.panel.IsFocused() && frontmostPID() == fixture.Process.Pid
 			})
 			panelScreen, _ := d.panel.GetScreen()
 			panelScreenID := "none"
@@ -374,11 +401,11 @@ func runDesktopProbe(d *Desktop) int {
 					selectedID = selected.ID
 				}
 				d.togglePanel()
-				// Let application activation and any Space transition settle before asserting.
+				// Let native window ordering and any Space transition settle before asserting.
 				time.Sleep(1200 * time.Millisecond)
 				pass := wait(func() bool {
 					screen, err := d.panel.GetScreen()
-					return err == nil && screen != nil && screen.ID == target.ID && d.panel.IsFocused() && panelOnActiveSpace(d.panel) && panelAboveFixture(d.panel, fixture.Process.Pid)
+					return err == nil && screen != nil && screen.ID == target.ID && !d.panel.IsFocused() && frontmostPID() == fixture.Process.Pid && panelOnActiveSpace(d.panel) && panelAboveFixture(d.panel, fixture.Process.Pid)
 				})
 				actual, _ := d.panel.GetScreen()
 				actualID := "none"
@@ -430,24 +457,110 @@ func runDesktopProbe(d *Desktop) int {
 		left := wait(func() bool { return didExit.Load() > 0 && !d.main.IsFullscreen() })
 		record("leave-fullscreen", left, fmt.Sprintf("focusRestored=%v %s", focusRestored, fullscreenDetail()))
 	}
-	failed := 0
-	for _, r := range results {
-		if !r.Pass {
-			failed++
+}
+
+func probePanelPresentation(d *Desktop, record func(string, bool, string), wait func(func() bool) bool) {
+	d.hidePanel()
+	// Settle the regular app's startup activation as in production, where the
+	// main window shows before the user switches to another application.
+	d.showMain()
+	if !wait(func() bool { return frontmostPID() == os.Getpid() && d.main.IsFocused() }) {
+		record("panel-presentation-fixture", false, "probe main window did not finish activation")
+		return
+	}
+	d.hideMain()
+	screen := mouseScreen()
+	if screen == nil {
+		record("panel-presentation-fixture", false, "no screen")
+		return
+	}
+	binary, err := os.Executable()
+	fixturePath := filepath.Join(d.engine.Root(), "panel-presentation-fixture")
+	if err == nil {
+		var data []byte
+		data, err = os.ReadFile(binary)
+		if err == nil {
+			err = os.WriteFile(fixturePath, data, 0700)
 		}
 	}
+	fixture := exec.Command(fixturePath)
+	fixture.Env = append(os.Environ(), "PI_POPCHAT_SCREEN_FIXTURE="+screen.ID)
+	if err == nil {
+		err = fixture.Start()
+	}
+	if err != nil {
+		record("panel-presentation-fixture", false, err.Error())
+		return
+	}
+	defer func() {
+		d.hidePanel()
+		_ = fixture.Process.Kill()
+		_ = fixture.Wait()
+	}()
+	foreground := func() bool { return frontmostPID() == fixture.Process.Pid && fixtureOnScreen(fixture.Process.Pid) }
+	stableSince := time.Now()
+	if !wait(func() bool {
+		if !foreground() {
+			stableSince = time.Now()
+			return false
+		}
+		return time.Since(stableSince) >= 500*time.Millisecond
+	}) {
+		record("panel-presentation-fixture", false, "owned external window did not become frontmost")
+		return
+	}
+	keyEvents := panelKeyEvents()
+	d.togglePanel()
+	shown := wait(d.panel.IsVisible)
+	time.Sleep(150 * time.Millisecond)
+	newKeyEvents := panelKeyEvents() - keyEvents
+	record("shortcut-keeps-foreground-focus", shown && foreground() && !d.panel.IsFocused() && newKeyEvents == 0, fmt.Sprintf("visible=%v foreignForeground=%v panelBecameKey=%d", shown, foreground(), newKeyEvents))
+	d.hidePanel()
+
+	// Restore the external application's focus after a failing shortcut check,
+	// so the selection check has the same precondition independently.
+	if !foreground() {
+		activateProbeApplication(fixture.Process.Pid)
+	}
+	ready := wait(foreground)
+	selection := func(text string) {
+		d.showSelection(selectionPayload{Text: text, Template: "{{text}}", Timezone: "UTC"}, screen)
+	}
+	keyEvents = panelKeyEvents()
+	selection("synthetic selection first")
+	first := d.engine.CurrentID("panel")
+	defer d.engine.Stop(first)
+	shown = wait(d.panel.IsVisible)
+	time.Sleep(150 * time.Millisecond)
+	newKeyEvents = panelKeyEvents() - keyEvents
+	record("selection-keeps-foreground-focus", ready && shown && foreground() && !d.panel.IsFocused() && newKeyEvents == 0, fmt.Sprintf("visible=%v foreignForeground=%v panelBecameKey=%d", shown, foreground(), newKeyEvents))
+
+	window := d.panel.NativeWindow()
+	bounds := d.panel.Bounds()
+	d.panel.SetPosition(bounds.X+35, bounds.Y+25)
+	moved := d.panel.Bounds()
+	keyEvents = panelKeyEvents()
+	selection("synthetic selection second")
+	second := d.engine.CurrentID("panel")
+	defer d.engine.Stop(second)
+	current := d.engine.Snapshot("panel").Current
+	record("selection-reuses-panel-for-new-session", bounds != moved && moved == d.panel.Bounds() && window == d.panel.NativeWindow() && d.panel.IsVisible() && first != "" && first != second && current != nil && len(current.Messages) == 1 && current.Messages[0].Text == "synthetic selection second", fmt.Sprintf("sameNativeWindow=%v sameBounds=%v distinctSession=%v", window == d.panel.NativeWindow(), moved == d.panel.Bounds(), first != second))
+	record("reused-panel-keeps-foreground-focus", foreground() && !d.panel.IsFocused() && panelKeyEvents() == keyEvents, "updating a visible panel does not make it key")
+	if os.Getenv("PI_POPCHAT_CHECK_DESKTOP_INPUT") == "1" {
+		probePanelClickInput(d, fixture.Process.Pid, record, wait)
+	}
+}
+
+func panelKeyEvents() int {
 	nativeProbeTrace.Lock()
-	trace := append([]nativeProbeTraceEntry{}, nativeProbeTrace.entries...)
-	nativeProbeTrace.Unlock()
-	b, _ := json.MarshalIndent(map[string]any{"suite": "owned-native-desktop", "results": results, "failed": failed, "dataDir": root, "windowEvents": trace}, "", "  ")
-	fmt.Println(string(b))
-	if path := os.Getenv("PI_POPCHAT_CHECK_OUTPUT"); path != "" {
-		_ = os.WriteFile(path, b, 0600)
+	defer nativeProbeTrace.Unlock()
+	count := 0
+	for _, entry := range nativeProbeTrace.entries {
+		if entry.Window == "panel" && entry.Event == "became-key" {
+			count++
+		}
 	}
-	if failed > 0 {
-		return 1
-	}
-	return 0
+	return count
 }
 
 type nativeProbeFactory struct{}

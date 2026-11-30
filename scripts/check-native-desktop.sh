@@ -1,5 +1,7 @@
 #!/bin/sh
 # Run serially with other desktop automation; this probe has its own instance ID.
+# PI_POPCHAT_CHECK_DESKTOP_CASE=panel-presentation runs only the focus and reuse checks.
+# PI_POPCHAT_CHECK_DESKTOP_INPUT=1 also sends mouse and keyboard events to the probe.
 set -eu
 cd "$(dirname "$0")/.."
 python3 - <<'PY'
